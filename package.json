@@ -21,7 +21,7 @@
     "jssha": "~3.3.1",
     "kdbxweb": "2.1.1",
     "openpgp": "^6.1.1",
-    "papaparse": "^5.5.2",
+    "papaparse": "^5.7.1",
     "passbolt-styleguide": "^5.16.1",
     "qrcode": "^1.5.4",
     "react": "^18.3.1",
