@@ -1,6 +1,6 @@
 {
   "name": "passly-browser-extension",
-  "version": "6.1.29",
+  "version": "6.1.30",
   "license": "AGPL-3.0",
   "copyright": "Copyright 2025 Passbolt SA",
   "description": "Passly web extension for the open source password manager for teams",
@@ -76,7 +76,8 @@
     "text-encoding-utf-8": "^1.0.2",
     "web-ext": "^10.4.0",
     "webpack": "^5.107.2",
-    "webpack-cli": "^7.0.2"
+    "webpack-cli": "^7.0.2",
+    "ws": "^8.21.0"
   },
   "overrides": {
     "@xmldom/xmldom": "0.8.15",
@@ -113,12 +114,18 @@
     "test:e2e:sync": "node e2e/delta-sync.e2e.js",
     "test:e2e:style": "node e2e/style-verification.e2e.js",
     "test:e2e:biometric": "node scripts/test-biometric-e2e.js",
+    "test:e2e:biometric:mac": "node e2e/biometric-matrix.e2e.js --platform=mac",
+    "test:e2e:biometric:linux": "node e2e/biometric-matrix.e2e.js --platform=linux",
+    "test:e2e:biometric:platforms": "node e2e/biometric-matrix.e2e.js",
     "test:e2e:offline": "node ../server-infra/e2e/scripts/test-offline-service-worker.js",
     "test:e2e:linux": "node e2e/cross-platform-matrix.e2e.js --platform=linux",
     "test:e2e:windows": "node e2e/cross-platform-matrix.e2e.js --platform=windows",
     "test:e2e:mac": "node e2e/cross-platform-matrix.e2e.js --platform=mac",
     "test:e2e:platforms": "node e2e/cross-platform-matrix.e2e.js",
     "test:e2e:all": "node e2e/first-load.e2e.js && node e2e/offline-vault.e2e.js && node e2e/style-verification.e2e.js && node e2e/delta-sync.e2e.js && npm run test:e2e:biometric && npm run test:e2e:offline",
-    "test:e2e:browserstack": "node ../server-infra/e2e/browserstack/run-browserstack-web.js"
+    "test:e2e:browserstack": "node ../server-infra/e2e/browserstack/run-browserstack-web.js",
+    "test:e2e:browserstack:biometric": "node ../server-infra/e2e/browserstack/run-browserstack-biometric.js",
+    "test:e2e:browserstack:biometric:mac": "node ../server-infra/e2e/browserstack/run-browserstack-biometric.js --platform=mac",
+    "test:e2e:browserstack:biometric:windows": "node ../server-infra/e2e/browserstack/run-browserstack-biometric.js --platform=windows"
   }
 }
