@@ -29,6 +29,7 @@
   const MESSAGE_CONFIRM = "passly.passkey-provider.confirm";
   const MESSAGE_SUSPEND = "passly.passkey-provider.suspend";
   const MESSAGE_RESUME = "passly.passkey-provider.resume";
+  const MESSAGE_DISMISS_CONFIRM = "passly.passkey-provider.dismiss-confirm";
   const BRIDGE_TIMEOUT = 500;
   const CONDITIONAL_MEDIATION = "conditional";
 
@@ -69,14 +70,25 @@
       if (!options?.publicKey) {
         return originalCredentialsCreate(options);
       }
+      if (options.signal?.aborted) {
+        return originalCredentialsCreate(options);
+      }
+      if (!isValidPublicKeyCreateOptions(options.publicKey)) {
+        return runNativeCredentialsCreate(options);
+      }
 
       try {
         const requestDetails = serializeCreateOptions(options.publicKey);
-        if (!(await confirmPasslyRequest("create", requestDetails))) {
+        const confirmResult = await confirmPasslyRequest("create", requestDetails, options.signal);
+        if (!confirmResult?.confirmed) {
           return runNativeCredentialsCreate(options);
         }
 
-        const result = await requestPassly(MESSAGE_CREATE, requestDetails);
+        const createPromise = requestPassly(MESSAGE_CREATE, {
+          ...requestDetails,
+          consentTicket: confirmResult.consentTicket,
+        });
+        const result = await withAbort(options.signal, createPromise);
         if (result?.skipped) {
           return runNativeCredentialsCreate(options);
         }
@@ -98,14 +110,25 @@
       if (options.mediation === CONDITIONAL_MEDIATION) {
         return runNativeCredentialsGet(options);
       }
+      if (options.signal?.aborted) {
+        return originalCredentialsGet(options);
+      }
+      if (!isValidPublicKeyGetOptions(options.publicKey)) {
+        return runNativeCredentialsGet(options);
+      }
 
       try {
         const requestDetails = serializeGetOptions(options.publicKey);
-        if (!(await confirmPasslyRequest("get", requestDetails))) {
+        const confirmResult = await confirmPasslyRequest("get", requestDetails, options.signal);
+        if (!confirmResult?.confirmed) {
           return runNativeCredentialsGet(options);
         }
 
-        const result = await requestPassly(MESSAGE_GET, requestDetails);
+        const getPromise = requestPassly(MESSAGE_GET, {
+          ...requestDetails,
+          consentTicket: confirmResult.consentTicket,
+        });
+        const result = await withAbort(options.signal, getPromise);
         if (result?.skipped) {
           return runNativeCredentialsGet(options);
         }
@@ -138,15 +161,76 @@
     };
   }
 
-  async function confirmPasslyRequest(operation, requestDetails) {
+  async function confirmPasslyRequest(operation, requestDetails, signal) {
+    const confirmPromise = requestPassly(MESSAGE_CONFIRM, {
+      operation,
+      ...requestDetails,
+    });
     try {
-      const result = await requestPassly(MESSAGE_CONFIRM, {
-        operation,
-        ...requestDetails,
-      });
-      return result?.confirmed === true;
+      const result = await withAbort(signal, confirmPromise);
+      return result || { confirmed: false };
+    } catch (error) {
+      if (signal?.aborted || error?.name === "AbortError" || error?.name === "TimeoutError") {
+        // The caller aborted while the confirmation dialog was open; ask the bridge to tear
+        // the dialog down so it does not linger after the caller has given up.
+        try {
+          await requestPassly(MESSAGE_DISMISS_CONFIRM, { operation, ...requestDetails });
+        } catch {
+          // Best effort; the dialog times out on its own if the bridge is unreachable.
+        }
+        throw error;
+      }
+      return { confirmed: false };
+    }
+  }
+
+  /*
+   * Rejects with an AbortError as soon as the given AbortSignal fires, so a caller that was
+   * cancelled does not stay blocked on an open confirmation dialog or in-flight request.
+   * When no signal is provided the original promise is returned untouched.
+   */
+  function withAbort(signal, promise) {
+    if (!signal) {
+      return promise;
+    }
+    if (signal.aborted) {
+      return Promise.reject(createAbortError(signal.reason));
+    }
+    let abortListener;
+    const abortPromise = new Promise((resolve, reject) => {
+      abortListener = () => {
+        reject(createAbortError(signal.reason));
+      };
+      signal.addEventListener("abort", abortListener, { once: true });
+    });
+    // Race the operation against the abort signal. Whichever settles first wins; the other is
+    // cleaned up so no listener or unhandled rejection leaks.
+    return Promise.race([promise, abortPromise]).finally(() => {
+      if (abortListener) {
+        signal.removeEventListener("abort", abortListener);
+      }
+    });
+  }
+
+  function createAbortError(reason) {
+    if (reason) {
+      if (reason instanceof Error || (typeof DOMException !== "undefined" && reason instanceof DOMException)) {
+        return reason;
+      }
+      try {
+        return new DOMException(String(reason), "AbortError");
+      } catch {
+        const error = new Error(String(reason));
+        error.name = "AbortError";
+        return error;
+      }
+    }
+    try {
+      return new DOMException("The operation was aborted.", "AbortError");
     } catch {
-      return false;
+      const error = new Error("The operation was aborted.");
+      error.name = "AbortError";
+      return error;
     }
   }
 
@@ -267,6 +351,91 @@
       window.addEventListener(CHANNEL_ACK, handleAck);
       window.dispatchEvent(new CustomEvent(CHANNEL_INIT, { detail: { token } }));
     });
+  }
+
+  function isValidChallenge(challenge) {
+    if (!challenge) {
+      return false;
+    }
+    if (challenge instanceof ArrayBuffer || Object.prototype.toString.call(challenge) === "[object ArrayBuffer]") {
+      return challenge.byteLength > 0;
+    }
+    if (ArrayBuffer.isView(challenge)) {
+      return challenge.byteLength > 0;
+    }
+    // WebAuthn requires challenge to be a BufferSource. Non-compliant values (e.g. strings)
+    // are delegated to native WebAuthn instead of being serialized here.
+    return false;
+  }
+
+  function isValidRpId(rpId, currentHostname) {
+    if (typeof rpId !== "string" || !rpId) {
+      return false;
+    }
+    if (rpId.trim() !== rpId) {
+      return false;
+    }
+    const clean = rpId.toLowerCase();
+    if (clean.includes(":") || clean.includes("/") || clean.includes(" ") || clean.includes("\\")) {
+      return false;
+    }
+    if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i.test(clean)) {
+      return false;
+    }
+
+    if (currentHostname) {
+      const host = currentHostname.trim().toLowerCase();
+      if (host === clean) {
+        return true;
+      }
+      if (!host.endsWith("." + clean)) {
+        return false;
+      }
+    }
+
+    if (!clean.includes(".") && clean !== "localhost") {
+      return false;
+    }
+
+    if (/\d+$/.test(clean)) {
+      return false;
+    }
+
+    if (/^(?:co|com|org|net|gov|edu|ac)\.[a-z]{2}$/i.test(clean)) {
+      return false;
+    }
+    if (/^(?:github\.io|gitlab\.io|pages\.dev|vercel\.app)$/i.test(clean)) {
+      return false;
+    }
+
+    return true;
+  }
+
+  function isValidPublicKeyGetOptions(publicKey) {
+    if (!publicKey || typeof publicKey !== "object") {
+      return false;
+    }
+    if (!isValidChallenge(publicKey.challenge)) {
+      return false;
+    }
+    if (publicKey.rpId !== undefined && !isValidRpId(publicKey.rpId, location.hostname)) {
+      return false;
+    }
+    return true;
+  }
+
+  function isValidPublicKeyCreateOptions(publicKey) {
+    if (!publicKey || typeof publicKey !== "object") {
+      return false;
+    }
+    if (!isValidChallenge(publicKey.challenge)) {
+      return false;
+    }
+    const rpId = publicKey.rp?.id;
+    if (rpId !== undefined && !isValidRpId(rpId, location.hostname)) {
+      return false;
+    }
+    return true;
   }
 
   function serializeCreateOptions(publicKey) {

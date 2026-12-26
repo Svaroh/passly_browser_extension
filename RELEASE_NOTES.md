@@ -1,3 +1,24 @@
+# v6.1.29
+Passly 6.1.29 delivers comprehensive security hardening for the Chromium MV3 passkey provider, aligns artifact packaging and user-visible manifests with the Passly identity, and removes unused `webNavigation` permissions for least-privilege compliance.
+
+### Changed
+- **Branding Alignment:** Renamed output artifact archives from `passbolt-${version}.zip` to `passly-${version}.zip` in webpack configs across all platforms. Updated extension action titles to "Passly Quickaccess" and shortcut command descriptions to "Open Passly in a new tab!".
+
+### Removed
+- **Unused `webNavigation` Permission:** Removed `webNavigation` from Chromium MV3, Chromium MV2, and Firefox manifests. In these targets, top-level navigation detection is handled by `tabs.onUpdated` (`TabService`). Safari continues to declare the permission where `browser.webNavigation.onCompleted` is actively used.
+
+### Fixed
+- **Passkey Provider Hardening, RP ID Authorization & Consent Protection:**
+  - **Suppress Dummy Probe Modals (":invalid:"):** Prevented Passly from intercepting malformed background WebAuthn probe requests (such as `rpId: ":invalid:"` fired by AliExpress). Probe calls are delegated cleanly to native browser WebAuthn without showing popups or throwing failed vault lookup warnings.
+  - **Canonical Effective RP ID Validation & PSL Enforcement in Service Worker:** Content fallback requests resolve the canonical effective RP ID (via `parseRequestDetails` and `getRpId`/`getRequestRpId`) and validate it against the verified sender origin and Public Suffix List via `tldts`. Parameter spoofing vectors (`rp.id` vs `rpId` precedence, `rp_id`, nested `publicKey.rpId`) and bare public suffixes (`co.uk`, `github.io`, etc.) are blocked with `unauthorized-rp-id` and sanitized before any vault interaction.
+  - **Single-Use Bound Consent Ticket:** The content script bridge issues a cryptographically random, single-use consent ticket strictly binding the operation, resolved RP ID, and challenge. Direct requests to create or retrieve credentials without a valid matching consent ticket are rejected with `NotAllowedError`.
+  - **Resolved Suspension Collision for Content Requests:** Removed `_suspendCount` skip checks from content script fallback handling so user-confirmed vault requests are never blocked when background conditional WebAuthn or native fallbacks hold a temporary proxy suspension.
+  - **Full Lifecycle Abort & Timeout Handling:** Honored `signal.aborted` and `TimeoutError` from `AbortSignal.timeout()` in the passkey confirmation dialog, ensuring expired or aborted requests immediately dismiss the dialog and reject without blocking the page on pending vault responses.
+  - **Dialog Host Encapsulation & Clickjacking Protection:** Removed predictable CSS selectors and enforced inline `!important` encapsulation styles on the host element. Integrated `MutationObserver` to immediately tear down the dialog if the host is removed from the DOM or if host styling (e.g. `opacity: 0`, `display: none`) is tampered with by page scripts.
+  - **Safety Focus on Cancel Button:** Focused the Cancel button by default upon opening to prevent accidental authorization if the user presses Enter while typing.
+  - **Multilingual Localization:** Provided complete, native localized copy across all supported extension languages (Ukrainian, French, German, Spanish, Italian, Dutch, Polish, Portuguese, Russian, Japanese, English).
+  - **Subframe & Cooldown Protection:** Suppressed popups in undersized iframes (`< 320x200 px`) and enforced a 6-second dismissal cooldown after explicit user cancelation. Concurrent requests to the same page are delegated to native WebAuthn to prevent multiple internal Passly confirmation dialogs from appearing simultaneously.
+
 # v6.1.21
 Passly 6.1.21 fixes Touch ID / biometric enrollment on Chrome login iframes, suppresses expected unauthenticated `Authentication is required to continue` console errors in background sync controllers, and hardens Linux E2E extension loading.
 
