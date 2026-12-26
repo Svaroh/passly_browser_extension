@@ -550,12 +550,24 @@ class PasskeyWebAuthenticationProxyService {
    * @returns {Promise<object>}
    */
   static async handleContentCreateRequest(message, sender) {
-    this._suspendCount = 0;
     const requestDetails = await this.prepareContentRequestDetails(message?.requestDetails, sender);
     const skipReason = await this.getContentFallbackSkipReason(requestDetails.origin);
     if (skipReason) {
       return { skipped: true, reason: skipReason };
     }
+
+    const parsedOptions = PasskeyWebauthnService.parseRequestDetails(requestDetails);
+    const effectiveRpId = PasskeyWebauthnService.getRpId(parsedOptions, requestDetails.origin);
+    if (!PasskeyContentFallbackService.isAuthorizedRpId(effectiveRpId, requestDetails.origin)) {
+      return { skipped: true, reason: "unauthorized-rp-id" };
+    }
+
+    // Sanitize requestDetails so downstream services always use the validated effective RP ID
+    requestDetails.rpId = effectiveRpId;
+    if (requestDetails.rp && typeof requestDetails.rp === "object") {
+      requestDetails.rp.id = effectiveRpId;
+    }
+    delete requestDetails.rp_id;
 
     if (!PasskeyWebauthnService.supportsCreateOptions(requestDetails)) {
       return { skipped: true, reason: "unsupported-create-options" };
@@ -575,12 +587,24 @@ class PasskeyWebAuthenticationProxyService {
    * @returns {Promise<object>}
    */
   static async handleContentGetRequest(message, sender) {
-    this._suspendCount = 0;
     const requestDetails = await this.prepareContentRequestDetails(message?.requestDetails, sender);
     const skipReason = await this.getContentFallbackSkipReason(requestDetails.origin);
     if (skipReason) {
       return { skipped: true, reason: skipReason };
     }
+
+    const parsedOptions = PasskeyWebauthnService.parseRequestDetails(requestDetails);
+    const effectiveRpId = PasskeyWebauthnService.getRequestRpId(parsedOptions, requestDetails.origin);
+    if (!PasskeyContentFallbackService.isAuthorizedRpId(effectiveRpId, requestDetails.origin)) {
+      return { skipped: true, reason: "unauthorized-rp-id" };
+    }
+
+    // Sanitize requestDetails so downstream services always use the validated effective RP ID
+    requestDetails.rpId = effectiveRpId;
+    if (requestDetails.rp && typeof requestDetails.rp === "object") {
+      requestDetails.rp.id = effectiveRpId;
+    }
+    delete requestDetails.rp_id;
 
     try {
       const secretDto = await PasskeyVaultResourceService.findSecretForAssertion(requestDetails);
@@ -614,6 +638,15 @@ class PasskeyWebAuthenticationProxyService {
       return { skipped: true, reason: skipReason };
     }
 
+    const parsedOptions = PasskeyWebauthnService.parseRequestDetails(requestDetails);
+    const effectiveRpId =
+      requestDetails?.operation === "create"
+        ? PasskeyWebauthnService.getRpId(parsedOptions, requestDetails.origin)
+        : PasskeyWebauthnService.getRequestRpId(parsedOptions, requestDetails.origin);
+    if (!PasskeyContentFallbackService.isAuthorizedRpId(effectiveRpId, requestDetails.origin)) {
+      return { skipped: true, reason: "unauthorized-rp-id" };
+    }
+
     if (requestDetails?.operation === "create" && !PasskeyWebauthnService.supportsCreateOptions(requestDetails)) {
       return { skipped: true, reason: "unsupported-create-options" };
     }
@@ -645,9 +678,6 @@ class PasskeyWebAuthenticationProxyService {
    * @returns {Promise<boolean>}
    */
   static async shouldSkipContentFallback(origin) {
-    if (this._suspendCount > 0) {
-      return true;
-    }
     return PasskeyContentFallbackService.shouldSkip(origin, () => this.isEnabled());
   }
 
@@ -657,9 +687,6 @@ class PasskeyWebAuthenticationProxyService {
    * @returns {Promise<string|null>}
    */
   static async getContentFallbackSkipReason(origin) {
-    if (this._suspendCount > 0) {
-      return "suspended";
-    }
     return PasskeyContentFallbackService.getSkipReason(origin, () => this.isEnabled());
   }
 

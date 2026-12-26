@@ -12,6 +12,7 @@
  * @since         5.12.135
  */
 
+import { parse } from "tldts";
 import GetActiveAccountService from "../../../../all/background_page/service/account/getActiveAccountService";
 import isMissingAccountError from "../../../../all/background_page/service/account/isMissingAccountError";
 import storage from "../../../../all/background_page/sdk/storage";
@@ -93,6 +94,66 @@ class PasskeyContentFallbackService {
     }
 
     return null;
+  }
+
+  /**
+   * Validate that the requested RP ID is authorized by the caller origin.
+   * Under W3C WebAuthn Level 3 (§5.1.4.1), the origin's effective domain must equal
+   * rpId or end with a period followed by rpId, and rpId must not be a public suffix.
+   * @param {string|null|undefined} rpId
+   * @param {string} origin
+   * @returns {boolean}
+   */
+  static isAuthorizedRpId(rpId, origin) {
+    if (!rpId || typeof rpId !== "string") {
+      return true;
+    }
+    let originHostname;
+    try {
+      originHostname = new URL(origin).hostname.toLowerCase();
+    } catch {
+      return false;
+    }
+    const cleanRpId = rpId.trim().toLowerCase();
+    if (
+      !cleanRpId ||
+      cleanRpId.includes(":") ||
+      cleanRpId.includes("/") ||
+      cleanRpId.includes(" ") ||
+      cleanRpId.includes("\\")
+    ) {
+      return false;
+    }
+    if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i.test(cleanRpId)) {
+      return false;
+    }
+
+    if (originHostname === cleanRpId) {
+      return true;
+    }
+
+    if (!originHostname.endsWith("." + cleanRpId)) {
+      return false;
+    }
+
+    if (!cleanRpId.includes(".") && cleanRpId !== "localhost") {
+      return false;
+    }
+
+    if (/\d+$/.test(cleanRpId)) {
+      return false;
+    }
+
+    try {
+      const parsed = parse(cleanRpId, { allowPrivateDomains: true });
+      if (parsed.domain === null && cleanRpId !== "localhost") {
+        return false;
+      }
+    } catch {
+      // Fallback
+    }
+
+    return true;
   }
 }
 

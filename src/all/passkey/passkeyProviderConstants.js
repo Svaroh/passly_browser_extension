@@ -37,6 +37,7 @@ export const PASSKEY_PROVIDER_MESSAGES = Object.freeze({
   CONFIRM: "passly.passkey-provider.confirm",
   SUSPEND: "passly.passkey-provider.suspend",
   RESUME: "passly.passkey-provider.resume",
+  DISMISS_CONFIRM: "passly.passkey-provider.dismiss-confirm",
   KEEPALIVE: "passly.passkey-provider.keepalive",
 });
 

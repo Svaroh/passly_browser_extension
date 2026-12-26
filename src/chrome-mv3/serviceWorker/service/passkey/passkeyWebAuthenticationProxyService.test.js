@@ -690,5 +690,175 @@ describe("PasskeyWebAuthenticationProxyService", () => {
         result: { skipped: true, reason: "unsupported-create-options" },
       });
     });
+
+    it("skips the content fallback when requested RP ID does not match sender origin", async () => {
+      const spoofedRequest = {
+        operation: "create",
+        rpId: "google.com",
+        challenge: "Y2hhbGxlbmdl",
+        user: { id: "dXNlci0x", name: "alice@example.com" },
+        pubKeyCredParams: [{ alg: -7, type: "public-key" }],
+      };
+
+      const createResponse = new Promise((resolve) => {
+        expect(
+          PasskeyWebAuthenticationProxyService.handleRuntimeMessage(
+            {
+              name: PasskeyWebAuthenticationProxyService.MESSAGE_CONTENT_CREATE,
+              requestDetails: spoofedRequest,
+            },
+            { url: "https://evil.com/phish" },
+            resolve,
+          ),
+        ).toBe(true);
+      });
+
+      await expect(createResponse).resolves.toEqual({
+        ok: true,
+        result: { skipped: true, reason: "unauthorized-rp-id" },
+      });
+
+      const getResponse = new Promise((resolve) => {
+        expect(
+          PasskeyWebAuthenticationProxyService.handleRuntimeMessage(
+            {
+              name: PasskeyWebAuthenticationProxyService.MESSAGE_CONTENT_GET,
+              requestDetails: { rpId: "google.com", challenge: "Y2hhbGxlbmdl" },
+            },
+            { url: "https://evil.com/phish" },
+            resolve,
+          ),
+        ).toBe(true);
+      });
+
+      await expect(getResponse).resolves.toEqual({
+        ok: true,
+        result: { skipped: true, reason: "unauthorized-rp-id" },
+      });
+    });
+
+    it("skips the content fallback when requested RP ID is a public suffix", async () => {
+      const publicSuffixRequest = {
+        operation: "create",
+        rpId: "co.uk",
+        challenge: "Y2hhbGxlbmdl",
+        user: { id: "dXNlci0x", name: "alice@example.co.uk" },
+        pubKeyCredParams: [{ alg: -7, type: "public-key" }],
+      };
+
+      const createResponse = new Promise((resolve) => {
+        expect(
+          PasskeyWebAuthenticationProxyService.handleRuntimeMessage(
+            {
+              name: PasskeyWebAuthenticationProxyService.MESSAGE_CONTENT_CREATE,
+              requestDetails: publicSuffixRequest,
+            },
+            { url: "https://shop.example.co.uk/register" },
+            resolve,
+          ),
+        ).toBe(true);
+      });
+
+      await expect(createResponse).resolves.toEqual({
+        ok: true,
+        result: { skipped: true, reason: "unauthorized-rp-id" },
+      });
+    });
+
+    it("blocks parameter spoofing bypass vectors (rp.id, rp_id, nested publicKey.rpId)", async () => {
+      const bypassVectors = [
+        {
+          name: "get via rp_id",
+          msg: PasskeyWebAuthenticationProxyService.MESSAGE_CONTENT_GET,
+          d: { origin: "https://evil.com", challenge: "Y2hhbGxlbmdl", rp_id: "google.com" },
+        },
+        {
+          name: "get via nested publicKey.rpId",
+          msg: PasskeyWebAuthenticationProxyService.MESSAGE_CONTENT_GET,
+          d: {
+            origin: "https://evil.com",
+            challenge: "Y2hhbGxlbmdl",
+            rpId: "evil.com",
+            publicKey: { rpId: "google.com" },
+          },
+        },
+        {
+          name: "create via rp.id vs rpId precedence",
+          msg: PasskeyWebAuthenticationProxyService.MESSAGE_CONTENT_CREATE,
+          d: {
+            origin: "https://evil.com",
+            rpId: "evil.com",
+            rp: { id: "google.com" },
+            challenge: "Y2hhbGxlbmdl",
+            user: { id: "dXNlcg", name: "user" },
+            pubKeyCredParams: [{ alg: -7, type: "public-key" }],
+          },
+        },
+        {
+          name: "create via rp_id",
+          msg: PasskeyWebAuthenticationProxyService.MESSAGE_CONTENT_CREATE,
+          d: {
+            origin: "https://evil.com",
+            rp_id: "google.com",
+            challenge: "Y2hhbGxlbmdl",
+            user: { id: "dXNlcg", name: "user" },
+            pubKeyCredParams: [{ alg: -7, type: "public-key" }],
+          },
+        },
+      ];
+
+      for (const { msg, d } of bypassVectors) {
+        const response = new Promise((resolve) => {
+          expect(
+            PasskeyWebAuthenticationProxyService.handleRuntimeMessage(
+              {
+                name: msg,
+                requestDetails: d,
+              },
+              { url: "https://evil.com/attack" },
+              resolve,
+            ),
+          ).toBe(true);
+        });
+
+        await expect(response).resolves.toEqual({
+          ok: true,
+          result: { skipped: true, reason: "unauthorized-rp-id" },
+        });
+      }
+    });
+
+    it("processes user-confirmed content requests even while proxy is suspended by background conditional WebAuthn", async () => {
+      // Background conditional WebAuthn or native fallback has suspended the proxy
+      await PasskeyWebAuthenticationProxyService.suspend();
+      expect(PasskeyWebAuthenticationProxyService._suspendCount).toBe(1);
+
+      const contentGetResponse = new Promise((resolve) => {
+        expect(
+          PasskeyWebAuthenticationProxyService.handleRuntimeMessage(
+            {
+              name: PasskeyWebAuthenticationProxyService.MESSAGE_CONTENT_GET,
+              requestDetails: {
+                challenge: "challenge",
+                origin: "https://login.example.com",
+                rpId: "login.example.com",
+              },
+            },
+            { url: "https://login.example.com/sign-in" },
+            resolve,
+          ),
+        ).toBe(true);
+      });
+
+      await expect(contentGetResponse).resolves.toEqual({
+        ok: true,
+        result: { id: "stored-passkey", type: "public-key" },
+      });
+      // The content request should not wipe out the suspend count
+      expect(PasskeyWebAuthenticationProxyService._suspendCount).toBe(1);
+
+      await PasskeyWebAuthenticationProxyService.resume();
+      expect(PasskeyWebAuthenticationProxyService._suspendCount).toBe(0);
+    });
   });
 });

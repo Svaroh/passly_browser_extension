@@ -4,6 +4,25 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
 
+## [6.1.29] - 2026-12-25
+### Changed
+- **Branding Alignment (`webpack.*.config.js`, manifests):** Renamed output build artifact archives from `passbolt-${version}.zip` to `passly-${version}.zip` across all browser targets (Chromium MV3, Chromium MV2, Firefox, and Safari). Updated extension action titles from "Passbolt Quickaccess" to "Passly Quickaccess" and shortcut descriptions to "Open Passly in a new tab!".
+
+### Removed
+- **Unused `webNavigation` Permission (`src/chrome-mv3/manifest.json`, `src/chrome/manifest.json`, `src/firefox/manifest.json`):** Removed the declared `webNavigation` permission from Chromium (MV3/MV2) and Firefox extension manifests. Navigation detection in these targets is handled via `tabs.onUpdated` (`TabService`), so the permission is not required and its removal satisfies Chrome Web Store least-privilege review policies. Safari retains `webNavigation` as it uses `browser.webNavigation.onCompleted`.
+
+### Fixed
+- **Passkey Provider Hardening, RP ID Authorization & Consent Protection (`passkeyProviderBridge.js`, `passkeyProviderPageScript.js`, `passkeyContentFallbackService.js`, `passkeyWebAuthenticationProxyService.js`):**
+  - **Suppress Dummy Probe Modals (":invalid:"):** Prevented Passly from intercepting malformed background WebAuthn probe requests (such as `rpId: ":invalid:"` fired by AliExpress). Probe calls are delegated cleanly to native browser WebAuthn without showing popups or throwing failed vault lookup warnings.
+  - **Canonical Effective RP ID Validation & PSL Enforcement in Service Worker:** Content fallback requests resolve the canonical effective RP ID (via `parseRequestDetails` and `getRpId`/`getRequestRpId`) and validate it against the verified sender origin and Public Suffix List via `tldts`. Parameter spoofing vectors (`rp.id` vs `rpId` precedence, `rp_id`, nested `publicKey.rpId`) and bare public suffixes (`co.uk`, `github.io`, etc.) are blocked with `unauthorized-rp-id` and sanitized before any vault interaction.
+  - **Single-Use Bound Consent Ticket:** The content script bridge issues a cryptographically random, single-use consent ticket strictly binding the operation, resolved RP ID, and challenge. Direct requests to create or retrieve credentials without a valid matching consent ticket are rejected with `NotAllowedError`.
+  - **Resolved Suspension Collision for Content Requests:** Removed `_suspendCount` skip checks from content script fallback handling so user-confirmed vault requests are never blocked when background conditional WebAuthn or native fallbacks hold a temporary proxy suspension.
+  - **Full Lifecycle Abort & Timeout Handling:** Honored `signal.aborted` and `TimeoutError` from `AbortSignal.timeout()` in the passkey confirmation dialog, ensuring expired or aborted requests immediately dismiss the dialog and reject without blocking the page on pending vault responses.
+  - **Dialog Host Encapsulation & Clickjacking Protection:** Removed predictable CSS selectors and enforced inline `!important` encapsulation styles on the host element. Integrated `MutationObserver` to immediately tear down the dialog if the host is removed from the DOM or if host styling (e.g. `opacity: 0`, `display: none`) is tampered with by page scripts.
+  - **Safety Focus on Cancel Button:** Focused the Cancel button by default upon opening to prevent accidental authorization if the user presses Enter while typing.
+  - **Multilingual Localization:** Provided complete, native localized copy across all supported extension languages (Ukrainian, French, German, Spanish, Italian, Dutch, Polish, Portuguese, Russian, Japanese, English).
+  - **Subframe & Cooldown Protection:** Suppressed popups in undersized iframes (`< 320x200 px`) and enforced a 6-second dismissal cooldown after explicit user cancelation. Concurrent requests to the same page are delegated to native WebAuthn to prevent multiple internal Passly confirmation dialogs from appearing simultaneously.
+
 ## [6.1.21] - 2026-11-17
 ### Fixed
 - **Touch ID / Biometric Enrollment Delegation in Embedded Login Iframes (`BiometricAuthRuntimeService`):** Fixed biometric credential creation failing silently with `NotAllowedError` (`publickey-credentials-create` Permissions Policy blocked in cross-origin `chrome-extension://` iframes such as `passbolt-iframe-login.html`). Embedded extension frames now delegate `createConfiguration`, `unlock`, and `isAvailable` directly to the parent Passly HTTPS page via `passbolt.biometric-auth.*-in-page`, and top-level extension pages fall back to page delegation when local WebAuthn is unavailable. Also added `passbolt.auth.login-offline` to QuickAccess biometric enrollment hooks.

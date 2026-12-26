@@ -28,6 +28,7 @@
   const MESSAGE_CONFIRM = "passly.passkey-provider.confirm";
   const MESSAGE_SUSPEND = "passly.passkey-provider.suspend";
   const MESSAGE_RESUME = "passly.passkey-provider.resume";
+  const MESSAGE_DISMISS_CONFIRM = "passly.passkey-provider.dismiss-confirm";
   const PORT_NAME = "passly.passkey-provider.port";
   const PAGE_SCRIPT_PATH = "contentScripts/js/passkey-provider/passkeyProviderPageScript.js";
   const THEME_STORAGE_KEY = "_passbolt_data";
@@ -41,6 +42,7 @@
     MESSAGE_CONFIRM,
     MESSAGE_SUSPEND,
     MESSAGE_RESUME,
+    MESSAGE_DISMISS_CONFIRM,
   ]);
 
   injectPageScriptFallback();
@@ -96,22 +98,31 @@
           return;
         }
 
-        if (event.detail.requestDetails?.operation === "create") {
-          try {
-            const skipCheck = await sendRuntimeMessage({
-              name: MESSAGE_UVPAA,
-              requestDetails: event.detail.requestDetails,
+        const requestDetails = event.detail.requestDetails || {};
+        const requestedRpId = requestDetails.rpId || requestDetails.rp?.id;
+        if (requestedRpId && !isValidRpId(requestedRpId, window.location.hostname)) {
+          dispatchResponse(requestId, {
+            ok: true,
+            result: { confirmed: false, skipped: true },
+          });
+          return;
+        }
+
+        try {
+          const skipCheck = await sendRuntimeMessage({
+            name: MESSAGE_UVPAA,
+            requestDetails: event.detail.requestDetails,
+          });
+          const reason = skipCheck?.result?.reason;
+          if (reason === "unsupported-create-options" || reason === "unauthorized-rp-id") {
+            dispatchResponse(requestId, {
+              ok: true,
+              result: { confirmed: false, skipped: true },
             });
-            if (skipCheck?.result?.reason === "unsupported-create-options") {
-              dispatchResponse(requestId, {
-                ok: true,
-                result: { confirmed: false, skipped: true },
-              });
-              return;
-            }
-          } catch {
-            // Do not block confirmation on UVPAA runtime message error
+            return;
           }
+        } catch {
+          // Do not block confirmation on UVPAA runtime message error
         }
 
         dispatchResponse(requestId, {
@@ -119,6 +130,53 @@
           result: await showConfirmation(event.detail.requestDetails),
         });
         return;
+      }
+
+      if (name === MESSAGE_DISMISS_CONFIRM) {
+        // The page script aborted while a confirmation dialog was open; tear it down so the
+        // dialog and its promise do not linger after the caller has given up.
+        const reqDetails = event.detail.requestDetails || {};
+        const op = reqDetails.operation === "create" ? "create" : "get";
+        const reqRpId = String(reqDetails.rpId || reqDetails.rp?.id || "")
+          .trim()
+          .toLowerCase();
+        const dismissKey = `${op}:${reqRpId}`;
+        if (activeConfirmation && (!activeConfirmation.key || activeConfirmation.key === dismissKey)) {
+          activeConfirmation.teardown();
+        }
+        dispatchResponse(requestId, {
+          ok: true,
+          result: { dismissed: true },
+        });
+        return;
+      }
+
+      if (name === MESSAGE_CREATE || name === MESSAGE_GET) {
+        const expectedOp = name === MESSAGE_CREATE ? "create" : "get";
+        const ticket = event.detail.consentTicket || event.detail.requestDetails?.consentTicket;
+        const reqDetails = event.detail.requestDetails || {};
+        const reqRpId = String(reqDetails.rpId || reqDetails.rp?.id || reqDetails.rp_id || window.location.hostname)
+          .trim()
+          .toLowerCase();
+        const reqChallenge = reqDetails.challenge || "";
+        if (
+          !activeConsent ||
+          activeConsent.ticket !== ticket ||
+          activeConsent.operation !== expectedOp ||
+          activeConsent.rpId !== reqRpId ||
+          (activeConsent.challenge && reqChallenge !== activeConsent.challenge) ||
+          Date.now() > activeConsent.expiresAt
+        ) {
+          dispatchResponse(requestId, {
+            ok: false,
+            error: {
+              name: "NotAllowedError",
+              message: "Passly passkey request was not authorized by user confirmation.",
+            },
+          });
+          return;
+        }
+        activeConsent = null;
       }
 
       const runtimeMessage = {
@@ -178,29 +236,96 @@
     (document.documentElement || document.head || document.body)?.appendChild(script);
   }
 
+  let activeConfirmation = null;
+  let activeConsent = null;
+  const dismissedOrigins = new Map();
+  const DISMISS_COOLDOWN_MS = 6_000;
+
   /**
    * @param {object} requestDetails The request details sent by the page script.
-   * @returns {Promise<{confirmed: boolean}>}
+   * @returns {Promise<{confirmed: boolean, skipped?: boolean, consentTicket?: string}>}
    */
   function showConfirmation(requestDetails = {}) {
-    return new Promise((resolve) => {
-      const copy = getConfirmationCopy(requestDetails);
-      const host = document.createElement("div");
-      const root = host.attachShadow({ mode: "closed" });
-      const style = document.createElement("style");
-      const backdrop = document.createElement("div");
-      const dialog = document.createElement("section");
-      const header = document.createElement("header");
-      const logo = document.createElement("img");
-      const title = document.createElement("h2");
-      const content = document.createElement("div");
-      const body = document.createElement("p");
-      const footer = document.createElement("footer");
-      const actions = document.createElement("div");
-      const cancelButton = document.createElement("button");
-      const confirmButton = document.createElement("button");
+    const siteOrigin = getPasskeyRequestOrigin(requestDetails);
+    const operation = requestDetails.operation === "create" ? "create" : "get";
+    const requestedRpId = String(requestDetails.rpId || requestDetails.rp?.id || "")
+      .trim()
+      .toLowerCase();
+    const confirmationKey = `${operation}:${requestedRpId}`;
 
-      style.textContent = `
+    // Cooldown check: if user recently dismissed a prompt for this site, do not spam them
+    if (siteOrigin) {
+      const dismissedUntil = dismissedOrigins.get(siteOrigin);
+      if (dismissedUntil && Date.now() < dismissedUntil) {
+        return Promise.resolve({ confirmed: false, skipped: true });
+      }
+    }
+
+    /*
+     * Singleton guard. Only one dialog can be open at a time.
+     * Concurrent requests are skipped and delegated to native WebAuthn to avoid
+     * stacking popups and prevent multi-request authorization on a single user click.
+     */
+    if (activeConfirmation) {
+      if (activeConfirmation.host && document.contains(activeConfirmation.host)) {
+        return Promise.resolve({ confirmed: false, skipped: true });
+      }
+      // The host was detached (e.g. removed by the page): tear down the stale dialog so its
+      // promise and keydown listener do not leak.
+      activeConfirmation.teardown();
+      activeConfirmation = null;
+    }
+
+    const confirmedRpId = requestedRpId || window.location.hostname.toLowerCase();
+    const confirmedChallenge = requestDetails.challenge || "";
+
+    // Subframe check: undersized iframes should not render modal popups
+    if (window !== window.top) {
+      if (window.innerWidth < 320 || window.innerHeight < 200) {
+        return Promise.resolve({ confirmed: false, skipped: true });
+      }
+    }
+
+    let resolveConfirmation;
+    const confirmationPromise = new Promise((resolve) => {
+      resolveConfirmation = resolve;
+    });
+
+    let settled = false;
+    let timeoutId = null;
+    let observer = null;
+
+    const copy = getConfirmationCopy(requestDetails);
+    const host = document.createElement("div");
+    host.style.setProperty("all", "initial", "important");
+    host.style.setProperty("position", "fixed", "important");
+    host.style.setProperty("inset", "0", "important");
+    host.style.setProperty("z-index", "2147483647", "important");
+    host.style.setProperty("display", "block", "important");
+    host.style.setProperty("opacity", "1", "important");
+    host.style.setProperty("visibility", "visible", "important");
+    host.style.setProperty("pointer-events", "auto", "important");
+    activeConfirmation = {
+      host,
+      promise: confirmationPromise,
+      key: confirmationKey,
+      teardown: () => finish(false, false),
+    };
+    const root = host.attachShadow({ mode: "closed" });
+    const style = document.createElement("style");
+    const backdrop = document.createElement("div");
+    const dialog = document.createElement("section");
+    const header = document.createElement("header");
+    const logo = document.createElement("img");
+    const title = document.createElement("h2");
+    const content = document.createElement("div");
+    const body = document.createElement("p");
+    const footer = document.createElement("footer");
+    const actions = document.createElement("div");
+    const cancelButton = document.createElement("button");
+    const confirmButton = document.createElement("button");
+
+    style.textContent = `
         :host {
           all: initial;
           --passly-passkey-main-text: hsl(0, 0%, 0%);
@@ -371,63 +496,117 @@
           outline: 0;
         }
       `;
-      host.dataset.theme = "default";
-      backdrop.className = "backdrop";
-      dialog.className = "dialog";
-      dialog.setAttribute("role", "dialog");
-      dialog.setAttribute("aria-modal", "true");
-      header.className = "header";
-      logo.className = "logo";
-      logo.alt = "";
-      logo.src = chrome.runtime.getURL("webAccessibleResources/img/logo/icon-48.png");
-      title.textContent = copy.title;
-      content.className = "content";
-      body.textContent = copy.body;
-      footer.className = "footer";
-      actions.className = "actions";
-      cancelButton.className = "secondary";
-      cancelButton.type = "button";
-      cancelButton.textContent = copy.cancel;
-      confirmButton.className = "primary";
-      confirmButton.type = "button";
-      confirmButton.textContent = copy.confirm;
+    host.dataset.theme = "default";
+    backdrop.className = "backdrop";
+    dialog.className = "dialog";
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    header.className = "header";
+    logo.className = "logo";
+    logo.alt = "";
+    logo.src = chrome.runtime.getURL("webAccessibleResources/img/logo/icon-48.png");
+    title.textContent = copy.title;
+    content.className = "content";
+    body.textContent = copy.body;
+    footer.className = "footer";
+    actions.className = "actions";
+    cancelButton.className = "secondary";
+    cancelButton.type = "button";
+    cancelButton.textContent = copy.cancel;
+    confirmButton.className = "primary";
+    confirmButton.type = "button";
+    confirmButton.textContent = copy.confirm;
 
-      header.append(logo, title);
-      content.append(body);
-      actions.append(cancelButton, confirmButton);
-      footer.append(actions);
-      dialog.append(header, content, footer);
-      backdrop.append(dialog);
-      root.append(style, backdrop);
-      (document.documentElement || document.body).append(host);
-      getCurrentTheme()
-        .then((theme) => {
-          host.dataset.theme = theme;
-          return theme;
-        })
-        .catch(() => null);
+    header.append(logo, title);
+    content.append(body);
+    actions.append(cancelButton, confirmButton);
+    footer.append(actions);
+    dialog.append(header, content, footer);
+    backdrop.append(dialog);
+    root.append(style, backdrop);
+    (document.documentElement || document.body).append(host);
+    getCurrentTheme()
+      .then((theme) => {
+        host.dataset.theme = theme;
+        return theme;
+      })
+      .catch(() => null);
 
-      const timeoutId = setTimeout(() => finish(false), 55_000);
+    timeoutId = setTimeout(() => finish(false, false), 55_000);
 
-      function finish(confirmed) {
-        clearTimeout(timeoutId);
-        window.removeEventListener("keydown", handleKeydown, true);
-        host.remove();
-        resolve({ confirmed });
-      }
-
-      function handleKeydown(event) {
-        if (event.key === "Escape") {
-          event.stopPropagation();
-          finish(false);
+    try {
+      observer = new MutationObserver((mutations) => {
+        if (!host || !document.contains(host)) {
+          finish(false, false);
+          return;
         }
-      }
+        for (const m of mutations) {
+          if (m.type === "attributes") {
+            const opacity = host.style.opacity;
+            const display = host.style.display;
+            const visibility = host.style.visibility;
+            if (opacity === "0" || display === "none" || visibility === "hidden" || host.hasAttribute("hidden")) {
+              finish(false, false);
+              return;
+            }
+          }
+        }
+      });
+      observer.observe(document.documentElement || document.body, { childList: true, subtree: true });
+      observer.observe(host, { attributes: true, attributeFilter: ["style", "class", "hidden"] });
+    } catch {
+      // MutationObserver fallback
+    }
 
-      cancelButton.addEventListener("click", () => finish(false));
-      confirmButton.addEventListener("click", () => finish(true));
-      window.addEventListener("keydown", handleKeydown, true);
-      setTimeout(() => confirmButton.focus(), 0);
-    });
+    function finish(confirmed, dismissed) {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+      }
+      if (observer) {
+        observer.disconnect();
+      }
+      window.removeEventListener("keydown", handleKeydown, true);
+      host.remove();
+      if (activeConfirmation?.host === host) {
+        activeConfirmation = null;
+      }
+      // Only an explicit user dismissal (cancel button / Escape) starts the anti-spam cooldown.
+      // A timeout or a programmatic teardown must not penalise the site.
+      if (dismissed && siteOrigin) {
+        dismissedOrigins.set(siteOrigin, Date.now() + DISMISS_COOLDOWN_MS);
+      }
+      if (confirmed) {
+        const consentTicket = randomId();
+        activeConsent = {
+          ticket: consentTicket,
+          operation,
+          rpId: confirmedRpId,
+          challenge: confirmedChallenge,
+          expiresAt: Date.now() + 30_000,
+        };
+        resolveConfirmation({ confirmed: true, consentTicket });
+      } else {
+        resolveConfirmation({ confirmed: false });
+      }
+    }
+
+    function handleKeydown(event) {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        finish(false, true);
+      }
+    }
+
+    cancelButton.addEventListener("click", () => finish(false, true));
+    confirmButton.addEventListener("click", () => finish(true, false));
+    window.addEventListener("keydown", handleKeydown, true);
+    setTimeout(() => cancelButton.focus(), 0);
+
+    return confirmationPromise;
   }
 
   /**
@@ -437,41 +616,219 @@
   function getConfirmationCopy(requestDetails = {}) {
     const operation = requestDetails.operation === "create" ? "create" : "get";
     const site = getPasskeyRequestSiteLabel(requestDetails);
-    const isUkrainian = (navigator.language || "").toLowerCase().startsWith("uk");
+    const lang = (navigator.language || "").toLowerCase().slice(0, 2);
 
-    if (isUkrainian) {
-      if (operation === "create") {
-        return {
-          title: "Зберегти passkey у Passly?",
-          body: `Сайт ${site} хоче створити passkey. Підтвердьте, що Passly може зберегти його у вашому сховищі.`,
-          confirm: "Зберегти",
-          cancel: "Скасувати",
-        };
+    switch (lang) {
+      case "uk":
+        return operation === "create"
+          ? {
+              title: "Зберегти passkey у Passly?",
+              body: `Сайт ${site} хоче створити passkey. Підтвердьте, що Passly може зберегти його у вашому сховищі.`,
+              confirm: "Зберегти",
+              cancel: "Скасувати",
+            }
+          : {
+              title: "Використати passkey з Passly?",
+              body: `Сайт ${site} запитує вхід через passkey. Підтвердьте використання ключа з вашого сховища.`,
+              confirm: "Використати",
+              cancel: "Скасувати",
+            };
+      case "fr":
+        return operation === "create"
+          ? {
+              title: "Enregistrer ce passkey dans Passly ?",
+              body: `${site} souhaite créer un passkey. Confirmez que Passly peut l'enregistrer dans votre coffre-fort.`,
+              confirm: "Enregistrer",
+              cancel: "Annuler",
+            }
+          : {
+              title: "Utiliser un passkey Passly ?",
+              body: `${site} demande une connexion par passkey. Confirmez l'utilisation d'une clé de votre coffre-fort.`,
+              confirm: "Utiliser",
+              cancel: "Annuler",
+            };
+      case "de":
+        return operation === "create"
+          ? {
+              title: "Passkey in Passly speichern?",
+              body: `${site} möchte einen Passkey erstellen. Bestätigen Sie, dass Passly ihn in Ihrem Tresor speichern darf.`,
+              confirm: "Speichern",
+              cancel: "Abbrechen",
+            }
+          : {
+              title: "Passly-Passkey verwenden?",
+              body: `${site} fordert eine Passkey-Anmeldung an. Bestätigen Sie die Verwendung eines Schlüssels aus Ihrem Tresor.`,
+              confirm: "Verwenden",
+              cancel: "Abbrechen",
+            };
+      case "es":
+        return operation === "create"
+          ? {
+              title: "¿Guardar esta passkey en Passly?",
+              body: `${site} desea crear una passkey. Confirme que Passly puede guardarla en su bóveda.`,
+              confirm: "Guardar",
+              cancel: "Cancelar",
+            }
+          : {
+              title: "¿Usar una passkey de Passly?",
+              body: `${site} solicita iniciar sesión con passkey. Confirme el uso de una clave de su bóveda.`,
+              confirm: "Usar passkey",
+              cancel: "Cancelar",
+            };
+      case "it":
+        return operation === "create"
+          ? {
+              title: "Salvare questa passkey in Passly?",
+              body: `${site} desidera creare una passkey. Conferma che Passly può salvarla nella tua cassaforte.`,
+              confirm: "Salva",
+              cancel: "Annulla",
+            }
+          : {
+              title: "Usare una passkey Passly?",
+              body: `${site} richiede l'accesso tramite passkey. Conferma l'uso di una chiave dalla tua cassaforte.`,
+              confirm: "Usa passkey",
+              cancel: "Annulla",
+            };
+      case "nl":
+        return operation === "create"
+          ? {
+              title: "Deze passkey opslaan in Passly?",
+              body: `${site} wil een passkey aanmaken. Bevestig dat Passly deze mag opslaan in uw kluis.`,
+              confirm: "Opslaan",
+              cancel: "Annuleren",
+            }
+          : {
+              title: "Een Passly-passkey gebruiken?",
+              body: `${site} vraagt om in te loggen met een passkey. Bevestig het gebruik van een sleutel uit uw kluis.`,
+              confirm: "Gebruiken",
+              cancel: "Annuleren",
+            };
+      case "pl":
+        return operation === "create"
+          ? {
+              title: "Zapisać ten passkey w Passly?",
+              body: `${site} chce utworzyć passkey. Potwierdź, że Passly może zapisać go w Twoim sejfie.`,
+              confirm: "Zapisz",
+              cancel: "Anuluj",
+            }
+          : {
+              title: "Użyć klucza Passly?",
+              body: `${site} wymaga logowania za pomocą passkey. Potwierdź użycie klucza ze swojego sejfu.`,
+              confirm: "Użyj klucza",
+              cancel: "Anuluj",
+            };
+      case "pt":
+        return operation === "create"
+          ? {
+              title: "Salvar esta passkey no Passly?",
+              body: `${site} deseja criar uma passkey. Confirme que o Passly pode salvá-la em seu cofre.`,
+              confirm: "Salvar",
+              cancel: "Cancelar",
+            }
+          : {
+              title: "Usar uma passkey do Passly?",
+              body: `${site} está solicitando login com passkey. Confirme o uso de uma chave do seu cofre.`,
+              confirm: "Usar passkey",
+              cancel: "Cancelar",
+            };
+      case "ru":
+        return operation === "create"
+          ? {
+              title: "Сохранить passkey в Passly?",
+              body: `Сайт ${site} хочет создать passkey. Подтвердите, что Passly может сохранить его в вашем хранилище.`,
+              confirm: "Сохранить",
+              cancel: "Отмена",
+            }
+          : {
+              title: "Использовать passkey из Passly?",
+              body: `Сайт ${site} запрашивает вход через passkey. Подтвердите использование ключа из вашего хранилища.`,
+              confirm: "Использовать",
+              cancel: "Отмена",
+            };
+      case "ja":
+        return operation === "create"
+          ? {
+              title: "このパスキーをPasslyに保存しますか？",
+              body: `${site} がパスキーの作成を要求しています。Passlyの保管庫への保存を確認してください。`,
+              confirm: "保存",
+              cancel: "キャンセル",
+            }
+          : {
+              title: "Passlyのパスキーを使用しますか？",
+              body: `${site} がパスキーによるサインインを要求しています。保管庫のキーの使用を確認してください。`,
+              confirm: "使用する",
+              cancel: "キャンセル",
+            };
+      default:
+        return operation === "create"
+          ? {
+              title: "Save this passkey in Passly?",
+              body: `${site} wants to create a passkey. Confirm that Passly can save it in your vault.`,
+              confirm: "Save",
+              cancel: "Cancel",
+            }
+          : {
+              title: "Use a Passly passkey?",
+              body: `${site} is requesting passkey sign-in. Confirm using a key from your vault.`,
+              confirm: "Use passkey",
+              cancel: "Cancel",
+            };
+    }
+  }
+
+  /**
+   * @param {string} rpId
+   * @param {string} [currentHostname]
+   * @returns {boolean}
+   */
+  function isValidRpId(rpId, currentHostname) {
+    if (typeof rpId !== "string" || !rpId) {
+      return false;
+    }
+    if (rpId.trim() !== rpId) {
+      return false;
+    }
+    const clean = rpId.toLowerCase();
+    if (clean.includes(":") || clean.includes("/") || clean.includes(" ") || clean.includes("\\")) {
+      return false;
+    }
+    if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i.test(clean)) {
+      return false;
+    }
+
+    if (currentHostname) {
+      const host = currentHostname.trim().toLowerCase();
+      if (host === clean) {
+        return true;
       }
-
-      return {
-        title: "Використати passkey з Passly?",
-        body: `Сайт ${site} запитує вхід через passkey. Підтвердьте використання ключа з вашого сховища.`,
-        confirm: "Використати",
-        cancel: "Скасувати",
-      };
+      if (!host.endsWith("." + clean)) {
+        return false;
+      }
     }
 
-    if (operation === "create") {
-      return {
-        title: "Save this passkey in Passly?",
-        body: `${site} wants to create a passkey. Confirm that Passly can save it in your vault.`,
-        confirm: "Save",
-        cancel: "Cancel",
-      };
+    if (!clean.includes(".") && clean !== "localhost") {
+      return false;
     }
 
-    return {
-      title: "Use a Passly passkey?",
-      body: `${site} is requesting passkey sign-in. Confirm using a key from your vault.`,
-      confirm: "Use passkey",
-      cancel: "Cancel",
-    };
+    if (/\d+$/.test(clean)) {
+      return false;
+    }
+
+    if (/^(?:co|com|org|net|gov|edu|ac)\.[a-z]{2}$/i.test(clean)) {
+      return false;
+    }
+    if (/^(?:github\.io|gitlab\.io|pages\.dev|vercel\.app)$/i.test(clean)) {
+      return false;
+    }
+
+    return true;
+  }
+
+  /**
+   * @returns {string}
+   */
+  function getPasskeyRequestOrigin() {
+    return window.location.origin;
   }
 
   /**
@@ -479,12 +836,45 @@
    * @returns {string}
    */
   function getPasskeyRequestSiteLabel(requestDetails = {}) {
-    const value = requestDetails.rp?.name || requestDetails.rpId || requestDetails.origin || location.origin;
-    try {
-      return new URL(value).hostname || value;
-    } catch {
-      return String(value).slice(0, 100);
+    const rawRpId = requestDetails.rpId || requestDetails.rp?.id;
+    if (rawRpId && isValidRpId(rawRpId, location.hostname)) {
+      return rawRpId;
     }
+    const lang = (navigator.language || "").toLowerCase().slice(0, 2);
+    let fallback = "this site";
+    switch (lang) {
+      case "uk":
+        fallback = "цей сайт";
+        break;
+      case "fr":
+        fallback = "ce site";
+        break;
+      case "de":
+        fallback = "diese Website";
+        break;
+      case "es":
+        fallback = "este sitio";
+        break;
+      case "it":
+        fallback = "questo sito";
+        break;
+      case "nl":
+        fallback = "deze site";
+        break;
+      case "pl":
+        fallback = "ta witryna";
+        break;
+      case "pt":
+        fallback = "este site";
+        break;
+      case "ru":
+        fallback = "этот сайт";
+        break;
+      case "ja":
+        fallback = "このサイト";
+        break;
+    }
+    return location.hostname || location.host || fallback;
   }
 
   /**

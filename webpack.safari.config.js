@@ -32,7 +32,7 @@ applyOutputClean(configs);
 const webExtPlugin = new WebExtPlugin({
   sourceDir: path.resolve(__dirname, "./build/all"),
   artifactsDir: path.resolve(__dirname, "./dist/safari"),
-  filename: `passbolt-${pkg.version}${isDevelopment ? "-debug" : ""}.zip`,
+  filename: `passly-${pkg.version}${isDevelopment ? "-debug" : ""}.zip`,
   expectedCount: configs.length,
   expectedFiles: COMMON_EXPECTED_FILES,
 });
