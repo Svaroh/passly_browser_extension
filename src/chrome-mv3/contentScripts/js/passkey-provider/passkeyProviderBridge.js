@@ -246,7 +246,7 @@
    * @returns {Promise<{confirmed: boolean, skipped?: boolean, consentTicket?: string}>}
    */
   function showConfirmation(requestDetails = {}) {
-    const siteOrigin = getPasskeyRequestOrigin(requestDetails);
+    const siteOrigin = getPasskeyRequestOrigin();
     const operation = requestDetails.operation === "create" ? "create" : "get";
     const requestedRpId = String(requestDetails.rpId || requestDetails.rp?.id || "")
       .trim()
