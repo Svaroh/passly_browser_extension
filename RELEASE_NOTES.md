@@ -1,3 +1,28 @@
+# v6.1.33
+Passly 6.1.33 restores fingerprint login on the Passly login page on Linux and sends fingerprint login from the QuickAccess popup on Linux straight to the Passly login page.
+
+### Fixed
+- **Linux Fingerprint Login on the Login Page:** On desktop Linux, fingerprint WebAuthn from extension documents (popup, login / recover iframes) is again always handed over to the Passly HTTPS page, which 6.1.32 had broken. macOS and Windows are unchanged.
+- **AES Key Origin:** Unlocks whose local AES key lives in the IndexedDB of the Passly page are relayed to the page instead of failing after the fingerprint was read.
+
+### Changed
+- **Linux QuickAccess:** The "Вхід по відбитку пальця" button opens `<trusted domain>/auth/login`, which starts the fingerprint login automatically.
+
+# v6.1.32
+Passly 6.1.32 brings Touch ID to the fingerprint login button on the Passly login page, where Chrome showed the "Use a phone or tablet" / "USB security key" dialog twice.
+
+### Fixed
+- **Fingerprint Login in the Login Page Iframe:** Together with Passly Styleguide 6.1.7, which delegates WebAuthn to the extension origin of the login, recover and account recovery iframes, these iframes now unlock locally like the QuickAccess popup instead of relaying to the HTTPS page, which cannot use credentials bound to the extension. Frames without the delegation keep the page relay.
+- **No Second Prompt After Cancel:** Cancelling the fingerprint prompt no longer opens another one on the Passly page; the page relay is only used when WebAuthn cannot run in the extension document at all.
+
+# v6.1.31
+Passly 6.1.31 fixes fingerprint (Touch ID) login in the Chrome Web Store build, where Chrome offered only "Use a phone or tablet" / "USB security key" instead of reading the fingerprint.
+
+### Fixed
+- **Fingerprint Login RP ID Mismatch:** If the browser refused the Passly domain as WebAuthn RP ID during enrollment (or the first prompt was dismissed), the credential was created for the extension origin while the configuration recorded the Passly domain, so Chrome could not find it at unlock time. Enrollment now records the RP ID the credential really belongs to (`rp_id_verified`), and unlock asks for exactly that RP ID. The extension origin differs per installation, which is why the store build was affected while the unpacked DEV build worked.
+- **Self-Healing Existing Configurations:** For configurations created before 6.1.31 the extension-origin fallback is kept; after the first successful unlock the real RP ID is stored, so following unlocks go straight to Touch ID.
+- **No Duplicate Prompts:** Cancelling the fingerprint prompt no longer triggers a second prompt for the same RP ID, and extension-origin configurations are not delegated to the Passly page.
+
 # v6.1.30
 Passly 6.1.30 adds BrowserStack cloud and local cross-platform test coverage for fingerprint (biometric) login across all testable variants, with macOS expected to fully pass and Linux known issues reported explicitly.
 

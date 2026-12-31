@@ -134,6 +134,7 @@ class BiometricAuthService {
       credential_id: data.credential_id,
       key_storage: data.key_storage,
       rp_id: data.rp_id,
+      rp_id_verified: data.rp_id_verified === true,
       salt: data.salt,
       iv: data.iv,
       ciphertext: data.ciphertext,
@@ -380,6 +381,7 @@ class BiometricAuthService {
       typeof data.credential_id === "string" &&
       (typeof data.key_storage === "undefined" || typeof data.key_storage === "string") &&
       (data.rp_id === null || typeof data.rp_id === "undefined" || typeof data.rp_id === "string") &&
+      (typeof data.rp_id_verified === "undefined" || typeof data.rp_id_verified === "boolean") &&
       typeof data.salt === "string" &&
       typeof data.iv === "string" &&
       typeof data.ciphertext === "string"

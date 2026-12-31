@@ -17,6 +17,7 @@ import {
   shouldOpenPassboltPageForQuickAccessPasskey,
 } from "./QuickAccess";
 import BiometricAuthFormService from "../service/biometricAuthFormService";
+import BiometricAuthRuntimeService from "../service/biometricAuthRuntimeService";
 
 describe("QuickAccess", () => {
   describe("ensureQuickAccessConfigured", () => {
@@ -63,6 +64,33 @@ describe("QuickAccess", () => {
   });
 
   describe("shouldOpenPassboltPageForQuickAccessPasskey", () => {
+    beforeEach(() => {
+      // Node reports the host OS through navigator.platform: keep the suite independent of the CI runner.
+      jest.spyOn(BiometricAuthRuntimeService, "isLinuxDesktop").mockReturnValue(false);
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it("Should go straight to the Passly login page from Chrome extension pages on Linux.", () => {
+      expect.assertions(1);
+      BiometricAuthRuntimeService.isLinuxDesktop.mockReturnValue(true);
+      delete global.location;
+      global.location = new URL("chrome-extension://extension-id/webAccessibleResources/quickaccess.html");
+
+      expect(shouldOpenPassboltPageForQuickAccessPasskey()).toBe(true);
+    });
+
+    it("Should not open a new page when already on the HTTPS Passly page on Linux.", () => {
+      expect.assertions(1);
+      BiometricAuthRuntimeService.isLinuxDesktop.mockReturnValue(true);
+      delete global.location;
+      global.location = new URL("https://pass.66ton99.org.ua/auth/login");
+
+      expect(shouldOpenPassboltPageForQuickAccessPasskey()).toBe(false);
+    });
+
     it("Should require the HTTPS Passbolt page for Firefox extension pages.", () => {
       expect.assertions(1);
       delete global.location;

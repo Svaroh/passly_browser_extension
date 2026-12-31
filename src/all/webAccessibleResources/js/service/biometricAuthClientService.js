@@ -20,6 +20,7 @@ const BIOMETRIC_AUTH_KEY_STORAGE_PRF = "prf";
 const BIOMETRIC_AUTH_KEY_STORAGE_INDEXEDDB = "indexeddb";
 const BIOMETRIC_AUTH_INDEXEDDB_NAME = "passbolt-biometric-auth";
 const BIOMETRIC_AUTH_INDEXEDDB_STORE = "keys";
+const EXTENSION_PROTOCOLS = ["chrome-extension:", "moz-extension:", "safari-web-extension:"];
 
 class BiometricAuthClientService {
   /**
@@ -30,6 +31,35 @@ class BiometricAuthClientService {
    */
   static isSupportedBrowserContext() {
     return globalThis.location?.protocol !== "moz-extension:";
+  }
+
+  /**
+   * Returns whether the current document is an extension page (popup, tab or iframe).
+   * @returns {boolean}
+   */
+  static isExtensionPage() {
+    return EXTENSION_PROTOCOLS.includes(globalThis.location?.protocol);
+  }
+
+  /**
+   * Returns the RP ID the browser applies when a WebAuthn request omits it: the
+   * caller origin host. On extension pages this is the extension id, which is
+   * unique per installation (an unpacked DEV build and a store build differ).
+   * @returns {string|null}
+   */
+  static getOriginRpId() {
+    return globalThis.location?.hostname || null;
+  }
+
+  /**
+   * Returns whether a configuration is bound to the current extension origin
+   * rather than to the Passly HTTPS domain.
+   * @param {object|null} configuration The biometric auth configuration.
+   * @returns {boolean}
+   */
+  static isExtensionOriginConfiguration(configuration) {
+    const originRpId = this.getOriginRpId();
+    return this.isExtensionPage() && Boolean(originRpId) && configuration?.rp_id === originRpId;
   }
 
   /**
@@ -76,7 +106,7 @@ class BiometricAuthClientService {
     }
 
     const salt = this.getRandomBytes(PRF_SALT_SIZE);
-    const credential = await this.createCredential(salt, rpId);
+    const { credential, rpId: effectiveRpId } = await this.createCredential(salt, rpId);
     const credentialId = this.getCredentialId(credential);
     const credentialIdBase64Url = this.arrayBufferToBase64Url(credentialId);
     const prfSecret = this.getPrfSecret(credential);
@@ -88,7 +118,9 @@ class BiometricAuthClientService {
       version: BIOMETRIC_AUTH_STORAGE_VERSION,
       credential_id: credentialIdBase64Url,
       key_storage: hasPrfSecret ? BIOMETRIC_AUTH_KEY_STORAGE_PRF : BIOMETRIC_AUTH_KEY_STORAGE_INDEXEDDB,
-      rp_id: rpId,
+      // The RP ID the credential was really created for, not the one first requested.
+      rp_id: effectiveRpId,
+      rp_id_verified: true,
       salt: this.arrayBufferToBase64Url(salt),
       iv: this.arrayBufferToBase64Url(encryptedPassphrase.iv),
       ciphertext: this.arrayBufferToBase64Url(encryptedPassphrase.ciphertext),
@@ -103,38 +135,52 @@ class BiometricAuthClientService {
    * @returns {Promise<string>}
    */
   static async unlock(configuration, rpId = null) {
-    rpId = this.normalizeRpId(configuration.rp_id || rpId, null);
+    const { passphrase } = await this.unlockWithDetails(configuration, rpId);
+    return passphrase;
+  }
+
+  /**
+   * Unlock a biometric auth configuration and report which RP ID the credential answered for.
+   *
+   * Configurations written before 6.1.31 may carry an `rp_id` that does not match
+   * the credential: enrollment silently fell back to the extension origin RP ID
+   * while still recording the Passly domain. Asking Chrome for the domain then
+   * finds no local credential and only offers "phone or tablet / USB security key"
+   * instead of Touch ID. Such unverified configurations keep a fallback to the
+   * origin RP ID; `rp_id_verified` configurations are asked for exactly once.
+   *
+   * @param {object} configuration The encrypted biometric auth configuration.
+   * @param {string|null} rpId The relying party id of the current Passly domain.
+   * @returns {Promise<{passphrase: string, rpId: string|null}>}
+   */
+  static async unlockWithDetails(configuration, rpId = null) {
     if (!this.isSupportedBrowserContext(rpId)) {
       throw new Error("Biometric authentication is not available in this browser context.");
     }
 
+    const originRpId = this.getOriginRpId();
+    const primaryRpId = this.getUnlockRpId(configuration, rpId);
+    const fallbackRpId = !configuration.rp_id_verified && primaryRpId && primaryRpId !== originRpId ? originRpId : null;
+
     const credentialId = this.base64UrlToArrayBuffer(configuration.credential_id);
     const salt = this.base64UrlToArrayBuffer(configuration.salt);
+    const usePrf = configuration.key_storage !== BIOMETRIC_AUTH_KEY_STORAGE_INDEXEDDB;
     let credential;
+    let effectiveRpId = primaryRpId || originRpId;
     try {
       credential = await navigator.credentials.get({
-        publicKey: this.buildCredentialRequestOptions(
-          credentialId,
-          salt,
-          rpId,
-          configuration.key_storage !== BIOMETRIC_AUTH_KEY_STORAGE_INDEXEDDB,
-        ),
+        publicKey: this.buildCredentialRequestOptions(credentialId, salt, primaryRpId, usePrf),
       });
     } catch (error) {
-      if (rpId && (error?.name === "SecurityError" || error?.name === "NotAllowedError")) {
-        try {
-          credential = await navigator.credentials.get({
-            publicKey: this.buildCredentialRequestOptions(
-              credentialId,
-              salt,
-              null,
-              configuration.key_storage !== BIOMETRIC_AUTH_KEY_STORAGE_INDEXEDDB,
-            ),
-          });
-        } catch {
-          throw error;
-        }
-      } else {
+      if (!fallbackRpId || (error?.name !== "SecurityError" && error?.name !== "NotAllowedError")) {
+        throw error;
+      }
+      try {
+        credential = await navigator.credentials.get({
+          publicKey: this.buildCredentialRequestOptions(credentialId, salt, null, usePrf),
+        });
+        effectiveRpId = fallbackRpId;
+      } catch {
         throw error;
       }
     }
@@ -147,34 +193,64 @@ class BiometricAuthClientService {
       configuration.key_storage === BIOMETRIC_AUTH_KEY_STORAGE_INDEXEDDB
         ? await this.getStoredLocalAesKey(configuration.credential_id)
         : this.getPrfSecretOrFail(credential);
-    return this.decryptPassphrase(
+    const passphrase = await this.decryptPassphrase(
       this.base64UrlToArrayBuffer(configuration.ciphertext),
       this.base64UrlToArrayBuffer(configuration.iv),
       decryptionKey,
     );
+
+    return { passphrase, rpId: effectiveRpId };
+  }
+
+  /**
+   * Resolve the RP ID to ask the authenticator for first.
+   * Configurations without `rp_id` stem from the background enrollment, which never
+   * set `rp.id`: on extension pages they belong to the extension origin.
+   * @param {object} configuration The encrypted biometric auth configuration.
+   * @param {string|null} rpId The relying party id of the current Passly domain.
+   * @returns {string|null}
+   */
+  static getUnlockRpId(configuration, rpId = null) {
+    if (configuration.rp_id) {
+      return this.normalizeRpId(configuration.rp_id, null);
+    }
+    if (this.isExtensionPage()) {
+      return this.getOriginRpId();
+    }
+    return this.normalizeRpId(rpId, null);
   }
 
   /**
    * Create a WebAuthn credential, retrying without PRF if the browser rejects the extension.
+   * When the extension may not claim the Passly domain as RP ID, the credential is
+   * created for the caller origin instead; the returned `rpId` always names the RP ID
+   * the credential really belongs to.
    * @param {ArrayBuffer} salt The PRF salt.
    * @param {string|null} rpId The relying party id.
-   * @returns {Promise<PublicKeyCredential>}
+   * @returns {Promise<{credential: PublicKeyCredential, rpId: string|null}>}
    */
   static async createCredential(salt, rpId = null) {
+    const effectiveRpId = rpId || this.getOriginRpId();
     try {
-      return await navigator.credentials.create({
+      const credential = await navigator.credentials.create({
         publicKey: this.buildCredentialCreationOptions(salt, rpId),
       });
+      return { credential, rpId: effectiveRpId };
     } catch (error) {
-      if (rpId && (error?.name === "SecurityError" || error?.name === "NotAllowedError")) {
+      if (
+        rpId &&
+        rpId !== this.getOriginRpId() &&
+        (error?.name === "SecurityError" || error?.name === "NotAllowedError")
+      ) {
         return this.createCredential(salt, null);
       }
       if (!this.isPrfUnsupportedError(error)) {
         throw error;
       }
-      return navigator.credentials.create({
+      const credential = await navigator.credentials.create({
         publicKey: this.buildCredentialCreationOptions(salt, rpId, false),
       });
+      return { credential, rpId: effectiveRpId };
     }
   }
 
@@ -415,6 +491,25 @@ class BiometricAuthClientService {
       throw new Error("The local biometric encryption key is not available.");
     }
     return record.key;
+  }
+
+  /**
+   * Returns whether this document can decrypt the configuration once the authenticator answers.
+   * PRF configurations derive the key from the authenticator; IndexedDB configurations need
+   * the AES key stored in the IndexedDB of the origin that created them.
+   * @param {object} configuration The encrypted biometric auth configuration.
+   * @returns {Promise<boolean>}
+   */
+  static async hasLocalDecryptionKey(configuration) {
+    if (configuration?.key_storage !== BIOMETRIC_AUTH_KEY_STORAGE_INDEXEDDB) {
+      return true;
+    }
+    try {
+      await this.getStoredLocalAesKey(configuration.credential_id);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
