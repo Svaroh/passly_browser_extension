@@ -38,8 +38,13 @@ export async function ensureQuickAccessConfigured(port, { detached = false, clos
   return false;
 }
 
+/**
+ * Whether fingerprint login from the QuickAccess must go straight to the Passly login page
+ * (Firefox, and Chrome on desktop Linux) instead of running WebAuthn in the popup.
+ * @returns {boolean}
+ */
 export function shouldOpenPassboltPageForQuickAccessPasskey() {
-  return globalThis.location?.protocol === "moz-extension:";
+  return BiometricAuthRuntimeService.usePassboltPageOrigin();
 }
 
 export async function openPassboltLoginPageForPasskey(port, { closeWindow = () => window.close() } = {}) {
